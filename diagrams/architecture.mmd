@@ -1,0 +1,105 @@
+flowchart LR
+%% VibeMatch RAG — System Architecture
+%% Render at https://mermaid.live or with the Mermaid CLI:
+%%   mmdc -i diagrams/architecture.mmd -o assets/architecture.png
+%% Legend: blue = human, purple = AI/LLM, green = deterministic retrieval,
+%%         red = guardrails, grey = testing, amber = data stores
+
+    %% ---------- INPUT ----------
+    subgraph INPUT["INPUT — Human"]
+        U["Human user<br/><i>types how they feel in plain English</i><br/>'I just finished a brutal week and<br/>want to disappear into something warm and slow'"]
+    end
+
+    U --> VAL
+
+    %% ---------- VALIDATION ----------
+    VAL{"<b>GUARDRAIL 1</b><br/>Input validation<br/>empty? over 500 chars?"}
+    VAL -->|rejected| ERRMSG["Plain-language error<br/><i>no API call made, no cost incurred</i>"]
+    ERRMSG --> U
+    VAL -->|accepted| PARSE
+
+    %% ---------- PROCESS ----------
+    subgraph PROCESS["PROCESS"]
+
+        PARSE["<b>1. QUERY PARSER</b> — LLM call #1<br/>Gemini 3.5 Flash<br/>free text → structured taste profile<br/>+ expanded description for search"]
+
+        G2{"<b>GUARDRAIL 2</b><br/>clamp energy to 0..1<br/>drop labels outside<br/>catalog vocabulary"}
+
+        PARSE --> G2
+
+        subgraph RET["<b>2. RETRIEVER</b> — deterministic, no AI"]
+            direction LR
+            SEM["<b>Semantic search</b><br/>all-MiniLM-L6-v2, local<br/>cosine similarity vs<br/>150 song-blurb vectors"]
+            NUM["<b>Numeric scorer</b><br/>Module 3 score_song()<br/>genre +2, mood +2,<br/>energy up to +3, acoustic +1"]
+            BLEND["<b>Blend</b><br/>0.6 × semantic<br/>+ 0.4 × numeric"]
+            SEM --> BLEND
+            NUM --> BLEND
+        end
+
+        G2 --> SEM
+        G2 --> NUM
+
+        DB[("<b>Song catalog</b><br/>150 songs, data/songs.csv<br/>+ cached embeddings")]
+        DB -.-> SEM
+        DB -.-> NUM
+
+        BLEND --> CAND["<b>Top 12 candidates</b><br/><i>the only songs the LLM will ever see</i>"]
+
+        GEN["<b>3. GENERATOR</b> — LLM call #2<br/>Gemini 3.5 Flash<br/>picks up to 5 and writes one<br/>grounded reason per song"]
+
+        CAND --> GEN
+
+        G4{"<b>GUARDRAIL 4</b><br/>API error:<br/>transient 503 / 429?"}
+        GEN -->|API error| G4
+        G4 -->|yes: retry with backoff| GEN
+
+        G3{"<b>GUARDRAIL 3</b><br/>every song_id in the<br/>retrieved set?<br/>duplicates? count ≤ k?"}
+        GEN -->|response| G3
+        G3 -->|invalid ids| REPAIR["Repair prompt<br/>listing the bad ids"]
+        REPAIR --> GEN
+
+        FB["<b>FALLBACK</b><br/>retrieval-only results,<br/>clearly labelled to the user"]
+        PARSE -.->|no API key| FB
+        G4 -.->|no: permanent failure| FB
+        G3 -.->|still invalid<br/>after repair| FB
+    end
+
+    %% ---------- OUTPUT ----------
+    subgraph OUTPUT["OUTPUT — Human"]
+        OUT["Ranked songs + grounded explanations<br/>CLI or Streamlit UI"]
+    end
+
+    G3 -->|valid| OUT
+    FB --> OUT
+    OUT --> HUMAN
+
+    %% ---------- VERIFICATION ----------
+    subgraph VERIFY["VERIFICATION — where results get checked"]
+        HUMAN["<b>Human evaluation</b><br/>scored rubric over 8 queries<br/>evidence/human_evaluation.md"]
+        TESTS["<b>Automated tests</b><br/>34 pytest tests, offline<br/>LLM stubbed with canned responses"]
+        LOG[("<b>Run log</b><br/>logs/runs.jsonl — one line per query:<br/>profile, candidate ids, final ids,<br/>guardrails fired, tokens, latency")]
+    end
+
+    OUT -.->|every query appends| LOG
+    G3 -.->|guardrail events| LOG
+    G4 -.->|retry events| LOG
+
+    TESTS -.->|asserts against| RET
+    TESTS -.->|asserts against| G3
+    HUMAN -.->|findings feed back into<br/>prompts, weights, catalog| PROCESS
+    LOG -.->|audited by| HUMAN
+
+    %% ---------- STYLES ----------
+    classDef human fill:#dbeafe,stroke:#1e40af,stroke-width:2px,color:#1e3a8a
+    classDef ai fill:#ede9fe,stroke:#6d28d9,stroke-width:2px,color:#4c1d95
+    classDef deterministic fill:#dcfce7,stroke:#15803d,stroke-width:2px,color:#14532d
+    classDef guard fill:#fee2e2,stroke:#b91c1c,stroke-width:2px,color:#7f1d1d
+    classDef testing fill:#f1f5f9,stroke:#475569,stroke-width:2px,color:#0f172a
+    classDef store fill:#fef3c7,stroke:#b45309,stroke-width:2px,color:#78350f
+
+    class U,OUT,HUMAN human
+    class PARSE,GEN ai
+    class SEM,NUM,BLEND,CAND deterministic
+    class VAL,G2,G3,G4,REPAIR,ERRMSG,FB guard
+    class TESTS testing
+    class DB,LOG store

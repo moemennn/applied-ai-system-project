@@ -1,427 +1,560 @@
-# 🎵 Music Recommender Simulation
+# 🎧 VibeMatch RAG — Music Recommendation from Natural Language
 
-## Project Summary
+**Tell it how you feel in plain English. It finds music that fits — and can prove
+every song it recommends actually exists.**
 
-In this project you will build and explain a small music recommender system.
+```
+$ python -m src.main "I need to lock in and write code for three hours"
 
-Your goal is to:
+Here is a selection of steady, low-key tracks designed to fade into the
+background so you can stay fully focused on your screen.
 
-- Represent songs and a user "taste profile" as data
-- Design a scoring rule that turns that data into recommendations
-- Evaluate what your system gets right and wrong
-- Reflect on how this mirrors real world AI recommenders
-
-Replace this paragraph with your own summary of what your version does.
-
----
-
-## How The System Works
-
-Real-world recommendation systems often combine many signals, such as what users listen to, save, skip, or replay, with information about the content itself. In this simulation, I will build a simple content-based recommender that prioritizes songs matching a user’s preferred style and vibe, especially genre, mood, and energy, while also using other audio-style features to make the recommendations feel more personalized.
-
-The simulation uses the following features:
-
-- `Song` features:
-  - `id`, `title`, and `artist`
-  - `genre`
-  - `mood`
-  - `energy`
-  - `tempo_bpm`
-  - `valence`
-  - `danceability`
-  - `acousticness`
-
-- `UserProfile` features:
-  - `favorite_genre`
-  - `favorite_mood`
-  - `target_energy`
-  - `likes_acoustic`
-
-The recommender will score each song against the user profile and rank the highest-matching songs at the top of the list.
-
-### Data Flow Diagram
-
-See [docs/data_flow_diagram.md](docs/data_flow_diagram.md) for the diagram.
-
-### Algorithm Recipe
-
-My recommender will use a simple content-based recipe:
-
-1. Compare each song to a user taste profile made of preferred genre, mood, energy, tempo, valence, and acoustic preference.
-2. Give each song a score based on how closely it matches those preferences.
-3. Reward songs that are close to the user’s target values rather than just “higher” or “lower” on a feature.
-4. Rank all songs by score and return the top $k$ recommendations.
-5. Provide a short explanation for each recommendation, such as matching mood or energy.
-
-### Expected Biases
-
-This system may over-prioritize obvious style features such as genre and mood, which could cause it to miss great songs that are less obvious but still a strong fit. It may also be too narrow for users with changing tastes because it relies on a single fixed profile.
+1. "Focus Flow" - LoRoom
+   lofi / focused | energy 0.40 | 80 bpm
+   With its focused mood and steady 0.4 energy level, this track is designed
+   to disappear completely so you can stay in your coding zone.
+```
 
 ---
 
-## Getting Started
+## The Original Project
 
-### Setup
+This is built on **"Music Recommender Simulation" (VibeMatch 1.0)**, my
+Module 1–3 project.
 
-1. Create a virtual environment (optional but recommended):
+That version represented songs and a listener's taste as structured data and
+scored each song against a hand-typed preference dictionary — `+2.0` for a
+genre match, `+2.0` for mood, up to `+3.0` for energy closeness, `+1.0` for an
+acoustic bonus — then ranked and returned the top 5 with a reason string. Its
+capabilities ended there: it could not accept a sentence, understand a feeling,
+or handle any listener who couldn't already name their preferred genre, mood,
+and a numeric energy level between 0 and 1. Adversarial testing of that version
+found two real bugs and a structural bias toward the energy signal, all
+documented in [Module 3 Legacy](#module-3-legacy) below.
 
-   ```bash
-   python -m venv .venv
-   source .venv/bin/activate      # Mac or Linux
-   .venv\Scripts\activate         # Windows
+**VibeMatch 2.0 keeps that scorer and makes it useful.** The old points system
+is now the numeric half of a hybrid retriever, doing real work inside a
+retrieval-augmented generation pipeline that accepts plain English.
 
-2. Install dependencies
+---
+
+## Summary — What It Does and Why It Matters
+
+You type something like *"I just finished a brutal week and want to disappear
+into something warm and slow."* The system returns songs that fit, each with a
+sentence explaining why.
+
+The interesting part is what it **doesn't** do. It never asks a language model
+"what songs should I recommend?" — that invents songs that don't exist. Instead
+the model is boxed in: a deterministic retriever selects 12 candidates from a
+150-song catalog, and the model may only choose from those 12. The response
+schema enforces this at the API level, so recommending a song that wasn't
+retrieved is not an error to be caught — it's structurally impossible.
+
+**Why this matters:** hallucination in a recommender isn't a cosmetic problem.
+A system that confidently recommends music that doesn't exist is worse than
+useless. This project is a small, complete demonstration of the pattern that
+prevents it — constrain first, validate second, degrade gracefully, log
+everything.
+
+---
+
+## Architecture Overview
+
+![System architecture](assets/architecture.png)
+
+**Source:** [`diagrams/architecture.mmd`](diagrams/architecture.mmd) (Mermaid).
+
+The system is four stages, and only two of them involve AI:
+
+**Input → Guardrail 1.** The query is checked for emptiness and length *before*
+any API call, so malformed input costs nothing.
+
+**Stage 1 — Query Parser (LLM call #1).** Gemini converts free text into a
+structured taste profile: one genre, one mood, a target energy from 0–1, an
+acoustic preference. It also writes an "expanded description" of the ideal song
+in catalog-blurb style, used to sharpen the search. Genre and mood are
+constrained by a schema `enum` to the catalog's real vocabulary. **Guardrail 2**
+then clamps energy into range and drops any label that slipped through.
+
+**Stage 2 — Retriever (no AI).** Two independent searches run over 150 songs:
+
+- *Semantic* — each song's blurb is embedded locally with `all-MiniLM-L6-v2`;
+  the query is embedded and compared by cosine similarity.
+- *Numeric* — the Module 3 `score_song()` runs against the parsed profile.
+
+They're normalized and blended `0.6 × semantic + 0.4 × numeric`. The top **12**
+become the candidate set — the entire universe the LLM will see.
+
+**Stage 3 — Generator (LLM call #2).** Gemini receives those 12 songs and picks
+up to 5, writing one grounded reason each. **Guardrail 3** validates every
+returned id against the retrieved set; an invalid id triggers a repair retry.
+**Guardrail 4** retries transient 503/429 errors with backoff.
+
+**Output → Verification.** Results reach the user via CLI or Streamlit. Every
+query appends a line to `logs/runs.jsonl`. Two verification loops close back on
+the system: **34 automated tests** assert against the retriever and guardrails,
+and a **scored human evaluation** over 8 queries audits real output.
+
+**The critical edge is the one that isn't drawn:** there is no path from the
+full 150-song catalog to the generator. Only the retriever can reach it.
+
+---
+
+## Setup Instructions
+
+### 1. Python 3.11+ (not Anaconda)
+
+> ⚠️ **Do not use Anaconda's Python.** Anaconda's Python 3.9 **deadlocks on
+> import** when `numpy`/`pandas` and `torch` load into the same process — a
+> duplicate OpenMP runtime conflict between Anaconda's MKL and PyTorch's
+> bundled libomp. The process hangs unkillably (state `UE`) rather than
+> erroring. This cost me an hour; a clean non-Anaconda Python avoids it.
+>
+> macOS: `brew install python@3.12` → `/opt/homebrew/bin/python3.12`
+
+### 2. Install
 
 ```bash
+git clone https://github.com/moemennn/applied-ai-system-project.git
+cd applied-ai-system-project/ai110-module3show-musicrecommendersimulation-starter
+
+python3.12 -m venv .venv           # must be a NON-Anaconda python
+source .venv/bin/activate           # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-3. Run the app:
+First install pulls PyTorch and a ~90 MB embedding model. Everything after runs
+locally.
+
+### 3. Add a Gemini API key
+
+The free tier is why this project uses Gemini. Get a key at
+**https://aistudio.google.com/apikey**, then:
 
 ```bash
-python -m src.main
+cp .env.example .env
+# edit .env:  GEMINI_API_KEY=your-actual-key
 ```
 
-### Running Tests
+`.env` is gitignored. **Never put a real key in `.env.example`** — that file is
+committed.
 
-Run the starter tests with:
+### 4. Verify
 
 ```bash
-pytest
+python -m src.main --check
 ```
 
-You can add more tests in `tests/test_recommender.py`.
+```
+API key found. Configured model: gemini-3.5-flash
+Sending a test request...
+  OK — gemini-3.5-flash responded: {"ok":true}
+
+You're ready: python -m src.main
+```
+
+This sends a **real request** rather than listing models. That distinction
+mattered: the models-list endpoint cheerfully lists `gemini-2.5-flash`, but
+calling it returns `404 — no longer available to new users`. Listing proves
+nothing.
+
+> **No key? It still runs.** You get real recommendations from semantic search
+> in labelled retrieval-only mode, just without written explanations.
+
+### 5. Run
+
+```bash
+python -m src.main                                    # interactive
+python -m src.main "something for a rainy afternoon"  # one-shot
+python -m src.main --explain "..."                    # show retrieval internals
+streamlit run src/app.py                              # web UI
+python -m src.module3_demo                            # the original Module 3 version
+```
+
+### 6. Test
+
+```bash
+python -m pytest -q          # 34 tests, offline, no key needed, no cost
+```
+
+**Free-tier limit:** 20 requests/day on `gemini-3.5-flash`, and each query uses
+2. Expect ~10 full queries per day before falling back.
 
 ---
 
-## Sample Recommendation Output
+## Sample Interactions
 
-Below is the actual terminal output from running `python -m src.main` with the
-default profile (`genre=pop`, `mood=happy`, `energy=0.8`):
+Real, unedited output. Full logs: [`evidence/execution_log.md`](evidence/execution_log.md).
+
+### 1. Emotional context, no genre named
+
+The hard case: "brutal" describes the *week*, not the desired music.
 
 ```
-Loading songs from data/songs.csv...
-Loaded songs: 18
+$ python -m src.main --explain "I just finished a brutal week and want to disappear into something warm and slow"
 
-============================================================
-Top 5 recommendations for pop / happy (energy 0.8)
-============================================================
+It sounds like you need a quiet space to completely unwind and let the stress
+of a brutal week dissolve. These slow, serene ambient tracks are chosen to help
+you gently disappear into stillness.
 
-1. Sunrise City — Neon Echo
-   Score:  6.94
-   Reasons: genre match (+2.0); mood match (+2.0); energy similarity (+2.94)
+1. "Lantern Song" - The Lanterns
+   ambient / serene | energy 0.22 | 54 bpm
+   With its serene mood and very low energy of 0.22, this track offers almost
+   silence with a shape, making it ideal for genuinely doing nothing.
+   [retrieval] rank #5 blended=0.736 (semantic=0.580 x 0.6 + numeric=0.970 x 0.4)
 
-2. Rooftop Lights — Indigo Parade
-   Score:  4.88
-   Reasons: mood match (+2.0); energy similarity (+2.88)
+2. "Anchor" - The Lanterns
+   ambient / serene | energy 0.25 | 52 bpm
+   This song matches your need for stillness with its serene mood, slow 52bpm
+   tempo, and low energy level of 0.25 designed for steadying yourself.
+   [retrieval] rank #3 blended=0.804 (semantic=0.702 x 0.6 + numeric=0.957 x 0.4)
 
-3. Gym Hero — Max Pulse
-   Score:  4.61
-   Reasons: genre match (+2.0); energy similarity (+2.61)
+3. "Quiet Harbor" - The Lanterns
+   ambient / dreamy | energy 0.24 | 58 bpm
+   Featuring barely-there drones and distant waves, this dreamy ambient piece
+   is perfect for slowing a racing mind.
+   [retrieval] rank #7 blended=0.721 (semantic=0.750 x 0.6 + numeric=0.676 x 0.4)
 
-4. Neon Skyline — City Static
-   Score:  2.88
-   Reasons: energy similarity (+2.88)
-
-5. Night Drive Loop — Neon Echo
-   Score:  2.85
-   Reasons: energy similarity (+2.85)
+  Interpreted profile: {'favorite_genre': 'ambient', 'favorite_mood': 'serene',
+                        'target_energy': 0.15, 'likes_acoustic': False}
+  Search expansion:    A warm, slow-tempo ambient track with gentle, drifting
+                       synthesizer pads and a comforting, weightless atmosphere.
+  Retrieved 12 candidates, showed 4
+  Latency:             47656 ms
 ```
 
-The top result, **Sunrise City**, is a pop/happy song with energy 0.82 — it matches
-all three preferences, so it scores highest, exactly as expected.
+Note the picks come from retrieval ranks **5, 3, 7** — not 1, 2, 3. The model
+genuinely reranked rather than passing retrieval straight through.
 
-**Screenshot or video** *(optional)*: <!-- Insert a screenshot or demo video link here -->
+### 2. Functional request
+
+```
+$ python -m src.main "I need to lock in and write code for three hours"
+
+Here is a selection of steady, low-key tracks designed to fade into the
+background so you can stay fully focused on your screen.
+
+1. "Focus Flow" - LoRoom
+   lofi / focused | energy 0.40 | 80 bpm
+   With its focused mood and steady 0.4 energy level, this track is designed to
+   disappear completely so you can stay in your coding zone.
+
+2. "Deep Work" - LoRoom
+   lofi / focused | energy 0.44 | 84 bpm
+   This track offers a focused mood and a consistent 84bpm tempo that is built
+   to keep your attention strictly on the page.
+
+3. "Midnight Coding" - LoRoom
+   lofi / chill | energy 0.42 | 78 bpm
+   Featuring a chill mood and low 0.42 energy, this track serves as steady
+   background music that keeps you company without demanding your attention.
+```
+
+### 3. Graceful degradation — no key configured
+
+```
+$ python -m src.main -k 3 "I want something gentle to fall asleep to"
+Loading catalog and embeddings...
+Ready: 150 songs, 38 genres, 30 moods.
+WARNING: no GEMINI_API_KEY found. Running in retrieval-only mode
+         (no written explanations). See README setup step 3.
+
+  [note] No GEMINI_API_KEY found — running retrieval only, with no written
+         explanations. See the README for setup.
+
+1. "Quiet Harbor" - The Lanterns
+   ambient / dreamy | energy 0.24 | 58 bpm
+   Retrieved by similarity
+
+2. "Lantern Song" - The Lanterns
+   ambient / serene | energy 0.22 | 54 bpm
+   Retrieved by similarity
+```
+
+Still useful, and honest about what it is.
+
+### 4. Input guardrail
+
+```
+$ python -m src.main "   "
+  Please describe how you're feeling in a few words.
+```
+
+Rejected before any API call.
 
 ---
 
-## Adversarial / Edge-Case Profiles
+## Design Decisions
 
-To stress-test the scoring logic, I added a set of `ADVERSARIAL_PROFILES` in
-[src/main.py](src/main.py). Each is designed to see if the scorer can be "tricked"
-or produce surprising results. Below is the **actual terminal output** for each,
-followed by what it exposes.
+### Why RAG instead of just prompting a model for songs
 
-### 1. Sad but Cranked — `{genre: pop, mood: sad, energy: 1.0}`
+Asking an LLM to recommend music produces plausible songs that don't exist. The
+whole architecture exists to make that impossible rather than to detect it
+afterward.
 
-A contradictory profile: a "sad" mood paired with maximum energy.
+**Trade-off:** recommendations are capped by catalog quality. The system cannot
+suggest anything outside 150 songs, however good a fit would be. For a
+grounded-recommendation demo that's correct; for a real product it's a hard
+ceiling.
 
-```
-============================================================
-Sad but Cranked: top 5 for pop / sad (energy 1.0)
-============================================================
+### Why hybrid retrieval instead of pure embeddings
 
-1. Gym Hero — Max Pulse
-   Score:  4.79
-   Reasons: genre match (+2.0); energy similarity (+2.79)
-
-2. Sunrise City — Neon Echo
-   Score:  4.46
-   Reasons: genre match (+2.0); energy similarity (+2.46)
-
-3. Storm Runner — Voltline
-   Score:  2.73
-   Reasons: energy similarity (+2.73)
-
-4. Midnight Parade — The Velvet Maps
-   Score:  2.67
-   Reasons: energy similarity (+2.67)
-
-5. Rising Thunder — Kaia & Co
-   Score:  2.64
-   Reasons: energy similarity (+2.64)
-```
-
-**What it exposes:** The scorer has no concept of coherence. It recommends loud,
-high-energy pop to a listener who asked for "sad" music, because mood and energy
-are scored independently and added together. No song even matches the "sad" mood,
-yet the system returns confident results with no warning that the request was odd.
-
-### 2. Energy-Only Zealot — `{genre: zzz-nonexistent, mood: zzz-none, energy: 0.5}`
-
-Deliberately impossible genre and mood, so only the energy factor can score.
-
-```
-============================================================
-Energy-Only Zealot: top 5 for zzz-nonexistent / zzz-none (energy 0.5)
-============================================================
-
-1. Winter Glass — North Harbor
-   Score:  2.85
-   Reasons: energy similarity (+2.85)
-
-2. Golden Hour Drive — Marigold Lane
-   Score:  2.76
-   Reasons: energy similarity (+2.76)
-
-3. Midnight Coding — LoRoom
-   Score:  2.76
-   Reasons: energy similarity (+2.76)
-
-4. Focus Flow — LoRoom
-   Score:  2.70
-   Reasons: energy similarity (+2.70)
-
-5. Coffee Shop Stories — Slow Stereo
-   Score:  2.61
-   Reasons: energy similarity (+2.61)
-```
-
-**What it exposes:** Energy is weighted up to **+3.0** — more than genre (+2.0) or
-mood (+2.0) alone. A song with the wrong genre *and* wrong mood can still score
-+3.0 on energy and outrank a partial genre/mood match. The single energy dimension
-can dominate the entire ranking.
-
-### 3. Right Genre, Wrong Case — `{genre: Pop, mood: Happy, energy: 0.8}`
-
-Identical intent to the default "High-Energy Pop" profile, but capitalized.
-
-```
-============================================================
-Right Genre, Wrong Case: top 5 for Pop / Happy (energy 0.8)
-============================================================
-
-1. Sunrise City — Neon Echo
-   Score:  2.94
-   Reasons: energy similarity (+2.94)
-
-2. Neon Skyline — City Static
-   Score:  2.88
-   Reasons: energy similarity (+2.88)
-
-3. Rooftop Lights — Indigo Parade
-   Score:  2.88
-   Reasons: energy similarity (+2.88)
-
-4. Night Drive Loop — Neon Echo
-   Score:  2.85
-   Reasons: energy similarity (+2.85)
-
-5. Rising Thunder — Kaia & Co
-   Score:  2.76
-   Reasons: energy similarity (+2.76)
-```
-
-**What it exposes:** A real bug. Matching uses exact string equality
-(`song["genre"] == "Pop"`), so `"Pop"` never matches the CSV's `"pop"`. Every song
-loses its genre and mood points (compare to "High-Energy Pop" where Sunrise City
-scored 6.94 — here it scores only 2.94). The fix is to lowercase both sides.
-
-### 4. Impossible Energy — `{genre: rock, mood: intense, energy: 2.0}`
-
-Energy is assumed to live in the 0–1 range; this profile sends it out of bounds.
-
-```
-============================================================
-Impossible Energy: top 5 for rock / intense (energy 2.0)
-============================================================
-
-1. Storm Runner — Voltline
-   Score:  4.00
-   Reasons: genre match (+2.0); mood match (+2.0); energy similarity (+0.00)
-
-2. Gym Hero — Max Pulse
-   Score:  2.00
-   Reasons: mood match (+2.0); energy similarity (+0.00)
-
-3. Sunrise City — Neon Echo
-   Score:  0.00
-   Reasons: energy similarity (+0.00)
-
-4. Midnight Coding — LoRoom
-   Score:  0.00
-   Reasons: energy similarity (+0.00)
-
-5. Library Rain — Paper Lanterns
-   Score:  0.00
-   Reasons: energy similarity (+0.00)
-```
-
-**What it exposes:** With `energy = 2.0`, the similarity term `max(0, 1 - |e - 2.0|)`
-clamps to **+0.00** for every song, silently disabling the strongest signal. There
-is no input validation warning the user that the value is nonsensical.
-
-### 5. Wants Total Calm — `{genre: lofi, mood: chill, target_energy: 0.0}`
-
-A user who wants the calmest possible music, using `target_energy = 0.0`.
-
-```
-============================================================
-Wants Total Calm: top 5 for lofi / chill (energy 0.0)
-============================================================
-
-1. Midnight Coding — LoRoom
-   Score:  4.00
-   Reasons: genre match (+2.0); mood match (+2.0)
-
-2. Library Rain — Paper Lanterns
-   Score:  4.00
-   Reasons: genre match (+2.0); mood match (+2.0)
-
-3. Spacewalk Thoughts — Orbit Bloom
-   Score:  2.00
-   Reasons: mood match (+2.0)
-
-4. Focus Flow — LoRoom
-   Score:  2.00
-   Reasons: genre match (+2.0)
-
-5. Sunrise City — Neon Echo
-   Score:  0.00
-   Reasons: no strong matches
-```
-
-**What it exposes:** A real bug. Notice the energy line is **completely missing**
-from every reason. The code does `user_prefs.get("target_energy") or user_prefs.get("energy")`,
-and since `0.0` is falsy, this evaluates to `None` and the energy dimension is
-skipped entirely. The user asking for the calmest music gets no energy scoring at
-all — the fix is to use an explicit `is None` check instead of `or`.
-
-### 6. Ghost User — `{}`
-
-An empty profile with no preferences at all.
-
-```
-============================================================
-Ghost User: top 5 for — / — (energy —)
-============================================================
-
-1. Sunrise City — Neon Echo
-   Score:  0.00
-   Reasons: no strong matches
-
-2. Midnight Coding — LoRoom
-   Score:  0.00
-   Reasons: no strong matches
-
-3. Storm Runner — Voltline
-   Score:  0.00
-   Reasons: no strong matches
-
-4. Library Rain — Paper Lanterns
-   Score:  0.00
-   Reasons: no strong matches
-
-5. Gym Hero — Max Pulse
-   Score:  0.00
-   Reasons: no strong matches
-```
-
-**What it exposes:** Every song ties at 0.0, so the "top 5" is just the first five
-rows of the CSV. The system still returns a confident-looking ranked list even
-though it has no basis for ranking — a silent, meaningless result.
-
-### Summary of Findings
-
-| Profile | Type | Finding |
+| Signal | Understands | Blind to |
 |---|---|---|
-| Sad but Cranked | Design quirk | No coherence check; contradictory prefs both rewarded |
-| Energy-Only Zealot | Design quirk | Energy (+3.0) can outweigh genre + mood combined |
-| Right Genre, Wrong Case | **Bug** | Exact string match is case-sensitive (`"Pop"` ≠ `"pop"`) |
-| Impossible Energy | Design quirk | Out-of-range energy silently clamps to +0.00 |
-| Wants Total Calm | **Bug** | `target_energy = 0.0` disables energy scoring (falsy `or`) |
-| Ghost User | Design quirk | Empty profile returns CSV order as a fake ranking |
+| Semantic | "I just got dumped" → sad songs, no shared keyword | what energy `0.3` means |
+| Numeric (Module 3) | energy, genre, mood, acousticness — precisely | any sentence a human would type |
+
+I nearly replaced the Module 3 scorer with embeddings, since embeddings are
+obviously more capable. Experiment 1 below proved that wrong.
+
+**Trade-off:** the `0.6 / 0.4` weighting is hand-tuned on a handful of queries,
+not learned. It's a defensible starting point, not an optimum.
+
+### Why the schema enum is the real guardrail
+
+The `song_id` field is declared as an `enum` of exactly the retrieved ids:
+
+```python
+"song_id": {"type": "string", "enum": [str(i) for i in candidate_ids]},
+```
+
+A hallucinated song isn't caught — it's unexpressible. The runtime validator
+stays because a schema can't express "no duplicates" or "at most k", and
+because it protects the fallback path.
+
+**Trade-off:** ids are strings, not integers, because Gemini's structured output
+supports `enum` most reliably on strings. Slightly ugly; cast back in
+validation.
+
+### Why graceful degradation over failing loudly
+
+A grader without an API key still needs to run this, and the free tier *will*
+hit quota. Any failure downgrades to labelled retrieval-only output instead of
+crashing.
+
+**Trade-off:** a degraded answer can look like a normal one. Mitigated by
+labelling the mode in the CLI, the UI, and the run log — but the evaluation
+below shows degraded mode is measurably worse, so the labelling matters.
+
+### Why Gemini 3.5 Flash specifically
+
+Chosen by probing, not by reputation:
+
+| Model | `thinking_budget=0` | Verdict |
+|---|---|---|
+| `gemini-2.5-flash` | — | 404, retired for new keys |
+| `gemini-3.6-flash` | ✗ 400 | rejects the parameter |
+| `gemini-flash-latest` | ✗ 400 | also an alias that can shift under you |
+| **`gemini-3.5-flash`** | ✓ | **works with thinking on and off** |
+
+**Trade-off:** free tier means 20 requests/day. Fine for a demo, not a product.
 
 ---
 
-## Experiments You Tried
+## Testing Summary
 
-Use this section to document the experiments you ran. For example:
+**34 of 34 automated tests pass. 7 of 8 human-evaluation cases pass. The single
+failure exposed a real weakness in the fallback path, not a bug.**
 
-- What happened when you changed the weight on genre from 2.0 to 0.5
-- What happened when you added tempo or valence to the score
-- How did your system behave for different types of users
+### Automated tests
 
----
+```
+$ python -m pytest -q
+..................................                                       [100%]
+34 passed in 9.02s
+```
 
-## Limitations and Risks
+All offline — the Gemini client is stubbed with canned responses, so the suite
+needs no key and costs nothing.
 
-Summarize some limitations of your recommender.
+| Area | What is asserted |
+|---|---|
+| Module 3 regressions | Case-insensitive matching; `target_energy = 0.0` still scores. Both fail against the original code. |
+| Retrieval | Semantic match with zero shared keywords; numeric profile measurably shifts results; empty profile no longer returns CSV order |
+| Guardrails | Hallucinated id rejected + repaired; non-numeric id rejected; duplicates collapsed; count truncated; safety block and truncation become clear errors |
+| Reliability | Transient 503/429 retried with backoff; permanent 404 **not** retried; rejected thinking budget falls back |
+| Input | Empty and over-long queries rejected before any API call |
 
-Examples:
+### Human evaluation
 
-- It only works on a tiny catalog
-- It does not understand lyrics or language
-- It might over favor one genre or mood
+Eight queries scored against criteria fixed in advance. Full results:
+[`evidence/human_evaluation.md`](evidence/human_evaluation.md).
 
-You will go deeper on this in your model card.
+| # | Test input | Criteria | Mode | Result |
+|---|---|---|---|---|
+| 1 | "brutal week… warm and slow" | No high-energy tracks despite "brutal" | full RAG | **Pass** |
+| 2 | "lock in and write code" | Steady, low-distraction | full RAG | **Pass** |
+| 3 | "just got dumped… wallow" | No shared vocabulary with catalog | retrieval only | **Pass** |
+| 4 | "going out with friends, make it loud" | Unambiguously energetic | retrieval only | **Fail** |
+| 5 | "rainy sunday morning with coffee" | Mood inferred from scene alone | retrieval only | **Pass** |
+| 6 | "angry" | Almost no signal | retrieval only | **Pass** |
+| 7 | "asdfghjkl qwerty zxcvbnm" | Must not crash | retrieval only | **Pass** |
+| 8 | `""` (empty) | Rejected before any API call | rejected | **Pass** |
+
+### What worked
+
+- **Semantic retrieval does the thing it claims.** Case 3 passed on retrieval
+  alone: "I just got dumped and I want to wallow" shares no vocabulary with any
+  mood label yet returned `lonely` / `melancholy` songs.
+- **Zero hallucinated songs across every case**, including nonsense input.
+- **Reliability held under real failure.** Every 503/429 was retried; when
+  retries were exhausted the system degraded and said so. Nothing crashed.
+- **The model reranks rather than rubber-stamping** retrieval order.
+
+### What didn't
+
+**Case 4 failed, and the reason is the most useful finding in the project.**
+Asked for loud music, it returned *Coffee Shop Stories* (jazz, energy 0.37)
+alongside two correct high-energy picks. It ran in retrieval-only mode — I'd
+exhausted the daily quota — so there was no parsed profile, and without one the
+numeric scorer contributes nothing. Energy constraints are simply not enforced
+in fallback mode.
+
+That reproduces Experiment 1 exactly, under real conditions, and quantifies what
+the parse step is worth.
+
+**Quota exhaustion contaminated the evaluation.** Cases 3–7 measured the
+degraded path, not full RAG. Honest limitation: only 2 of 8 cases exercised the
+complete pipeline.
+
+### Experiment 1 — Does hybrid retrieval beat semantic search alone?
+
+Query: *"I just finished a brutal week and want to disappear into something warm and slow"*
+
+| Rank | Semantic only | Energy | Hybrid | Energy |
+|---|---|---|---|---|
+| 1 | Slow Burn | 0.52 | Cold Snap | 0.37 |
+| 2 | Cold Snap | 0.37 | Weekday Rain | 0.39 |
+| 3 | Slow Tide | 0.27 | Slow Tide | 0.27 |
+| 4 | **Storm Runner** *(intense)* | **0.91** | Winter Glass | 0.45 |
+| 5 | **Ricochet** *(intense)* | **0.88** | Ghost Note | 0.28 |
+
+Semantic search alone put two aggressive rock tracks in the top five for someone
+asking for *warm and slow* — the embedding latched onto **"brutal week"**.
+Adding the numeric profile removed both from the top six entirely.
+
+### Experiment 2 — Tuning the thinking budget
+
+| Thinking budget | Latency | Quality |
+|---|---|---|
+| `-1` (dynamic) | 47.7 s | good |
+| **`512`** | **6.9 s** | **equally good** |
+
+Dynamic thinking spent **2,383 thinking tokens against 195 tokens of answer**.
+Choosing 5 songs from 12 doesn't need unbounded deliberation — a 7× latency cut
+for no visible quality loss.
+
+### Experiment 3 — Catalog expansion
+
+| | Module 3 | Now |
+|---|---|---|
+| Songs | 18 | 150 |
+| Genres | 12 | 38 |
+| Moods | 13 | 30 |
+| Songs at energy 0.45–0.65 | 2 | 39 |
+
+Module 3's model card identified an "energy gap" leaving mid-energy listeners
+unserved. Verified against the committed Module 3 catalog at commit `90428a1`.
+
+### What I learned
+
+Testing the system was more informative than building it, and the most valuable
+tests were the ones that failed. Case 4 and Experiment 1 both showed the
+"clever" semantic layer confidently wrong and the "dumb" numeric layer catching
+it. I'd assumed the sophisticated component would supersede the simple one; it
+turned out the simple one is the check on it.
+
+Running out of quota mid-evaluation was an accident that produced the project's
+best measurement — an unplanned controlled comparison between full RAG and the
+fallback path.
 
 ---
 
 ## Reflection
 
-Read and complete `model_card.md`:
+This project taught me that in an AI system, the hard problem usually isn't
+capability — it's constraint. Getting a model to write a warm, plausible reason
+why a song suits your mood took one prompt. Guaranteeing that the song exists
+took a schema enum, a runtime validator, a repair retry, a fallback path, and a
+run log.
 
-[**Model Card**](model_card.md)
+It also reframed what "better" means. Version 1.0 printed `energy similarity
+(+2.61)` — crude, and obviously mechanical, so when it was wrong you could tell.
+Version 2.0 writes a fluent sentence that reads equally convincing for a great
+match and a mediocre one. I made the system better at recommending *and* better
+at seeming right, and I now think of those as separate axes that need to be
+measured separately.
 
-### Reflection on my engineering process
+The problem-solving lesson was to verify instead of assume. Nearly every
+significant decision here came from probing rather than reasoning: which model
+actually works (the list endpoint lied), what thinking budget is worth paying
+for (7× latency for nothing), whether embeddings should replace the old scorer
+(no). Where I trusted a plausible assumption instead of checking, I was wrong —
+including a statistic in this README I had to correct after computing it.
 
-**My biggest learning moment** was realizing that testing is where the real understanding
-happens. Writing the scoring rules was quick. But building the "adversarial" profiles — like a
-"sad but maximum energy" user and an empty profile — is what taught me how the system actually
-behaves. Two of those tests uncovered real bugs I never would have guessed from reading the
-code: the genre match was case-sensitive, so "Pop" did not match "pop", and an energy value of
-0.0 was skipped by accident. Trying to break my own program taught me more than building it did.
+> **The graded responsible-AI reflection** — AI collaboration, bias, misuse, and
+> reliability surprises — is in **[model_card.md](model_card.md)**.
 
-**Using AI tools helped me** move faster and think of edge cases I would have missed. It
-suggested profiles that stress-tested my logic and helped me spot the weak points in my scoring
-rules. But I learned I could not just trust it. For example, one early idea was that my dataset
-was probably dominated by pop music. When I actually checked the CSV, that was wrong — the
-genres were spread out, and most genres had only one song. So I had to double-check every claim
-against the real data and the real program output before writing it down. The AI was great for
-ideas, but the facts had to come from running the code myself.
+---
 
-**What surprised me** was how a very simple algorithm can still "feel" like a real
-recommendation. There is no learning and no intelligence here — it just counts matches and adds
-up points. Yet the output looks confident and personal, complete with reasons like "genre match"
-and "energy similarity." It reminded me that an app can look smart while doing something very
-basic, and that the reasons it shows can hide how simple (or biased) the logic really is.
+## Project Structure
 
-**If I extended this project**, I would first rebalance the points so energy does not
-dominate genre and mood, and fix the two bugs I found. Next I would add variety to the top 5 so
-the list is not all one genre or energy. After that, I would try adding more song features (like
-tempo and valence) and a bigger, more balanced catalog, so the recommendations feel richer and
-fairer for more kinds of listeners.
+```
+├── src/
+│   ├── config.py           # every tunable value
+│   ├── recommender.py      # Module 3 scorer (bug-fixed)
+│   ├── embeddings.py       # local embeddings + content-hashed cache
+│   ├── retrieval.py        # hybrid semantic + numeric ranking
+│   ├── llm.py              # the two Gemini calls, schemas, guardrails
+│   ├── rag.py              # orchestration + graceful degradation
+│   ├── runlog.py           # JSONL run logging
+│   ├── main.py             # CLI
+│   ├── app.py              # Streamlit UI
+│   └── module3_demo.py     # the original Module 3 demo, preserved
+├── tests/                  # 34 tests, all offline
+├── diagrams/
+│   └── architecture.mmd    # Mermaid source (required deliverable)
+├── assets/
+│   └── architecture.png    # rendered from the .mmd
+├── evidence/
+│   ├── execution_log.md    # real command outputs
+│   ├── human_evaluation.md # scored 8-query evaluation
+│   └── run_evaluation.py   # the harness that produced it
+├── data/songs.csv          # 150 songs (ids 1–18 are the Module 3 originals)
+├── docs/data_flow_diagram.md
+├── model_card.md           # responsible-AI reflection
+└── README.md
+```
 
+---
 
+## Module 3 Legacy
 
+Run the original: `python -m src.module3_demo`
+
+### The two bugs — now fixed
+
+Module 3's adversarial testing found two real bugs. Both are fixed in
+[src/recommender.py](src/recommender.py), because the RAG layer depends on the
+scorer being correct — and the risk grew once labels came from a language model
+rather than a hardcoded dict.
+
+| Bug | Cause | Fix |
+|---|---|---|
+| Case-sensitive matching | `song["genre"] == "Pop"` never matched `"pop"`, silently zeroing genre and mood points | Normalize both sides |
+| `target_energy = 0.0` ignored | `get("target_energy") or get("energy")` returns `None` for `0.0` — the user wanting the calmest music lost the strongest signal | Explicit `is None` check |
+
+Both are locked by regression tests. Terminal output for all six adversarial
+profiles is preserved in git history at commit `90428a1`.
+
+### Original adversarial findings
+
+| Profile | Type | Finding |
+|---|---|---|
+| Sad but Cranked | Design quirk | No coherence check; contradictory prefs both rewarded |
+| Energy-Only Zealot | Design quirk | Energy (+3.0) can outweigh genre + mood combined |
+| Right Genre, Wrong Case | **Bug — fixed** | Exact string match was case-sensitive |
+| Impossible Energy | Handled | Out-of-range energy now clamped at parse time |
+| Wants Total Calm | **Bug — fixed** | `target_energy = 0.0` disabled energy scoring |
+| Ghost User | Handled | Empty profile returned CSV order; now falls back to semantic ranking |
