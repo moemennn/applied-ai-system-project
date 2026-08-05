@@ -1,3 +1,11 @@
+# Core RAG pipeline
+google-genai>=1.0          # Gemini API client (free tier at aistudio.google.com)
+sentence-transformers>=3.0 # local embedding model for semantic retrieval
+numpy>=1.21                # vector math for cosine similarity
+
+# Interfaces
+streamlit>=1.30            # web UI  (streamlit run src/app.py)
+
+# Data + tests
 pandas
 pytest
-streamlit
