@@ -7,6 +7,10 @@ class Song:
     """
     Represents a song and its attributes.
     Required by tests/test_recommender.py
+
+    `blurb` is a short natural-language description added for the RAG layer.
+    It defaults to "" so Module 3 code that builds Songs positionally still
+    works unchanged.
     """
     id: int
     title: str
@@ -18,6 +22,7 @@ class Song:
     valence: float
     danceability: float
     acousticness: float
+    blurb: str = ""
 
 @dataclass
 class UserProfile:
@@ -109,11 +114,28 @@ def load_songs(csv_path: str) -> List[Dict]:
                 "valence": float(row["valence"]),
                 "danceability": float(row["danceability"]),
                 "acousticness": float(row["acousticness"]),
+                # Optional: only present in the expanded RAG catalog.
+                "blurb": (row.get("blurb") or "").strip(),
             }
             songs.append(parsed_row)
 
-    print(f"Loading songs from {csv_path}...")
     return songs
+
+
+def _norm(value) -> Optional[str]:
+    """
+    Normalize a genre/mood label for comparison.
+
+    Module 3 finding: matching used exact string equality, so the profile
+    "Pop" never matched the catalog's "pop" and every song silently lost its
+    genre and mood points. Folding case and whitespace here fixes that, and
+    matters more now that the labels can come from a language model rather
+    than a hardcoded dict.
+    """
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
 
 def score_song(user_prefs: Dict, song: Dict) -> Tuple[float, List[str]]:
     """
@@ -123,15 +145,23 @@ def score_song(user_prefs: Dict, song: Dict) -> Tuple[float, List[str]]:
     score = 0.0
     reasons: List[str] = []
 
-    genre_pref = user_prefs.get("favorite_genre") or user_prefs.get("genre")
-    mood_pref = user_prefs.get("favorite_mood") or user_prefs.get("mood")
-    target_energy = user_prefs.get("target_energy") or user_prefs.get("energy")
+    genre_pref = _norm(user_prefs.get("favorite_genre") or user_prefs.get("genre"))
+    mood_pref = _norm(user_prefs.get("favorite_mood") or user_prefs.get("mood"))
+
+    # Module 3 finding: this used `get("target_energy") or get("energy")`,
+    # which returns None when target_energy is 0.0 because 0.0 is falsy — so
+    # the user asking for the calmest possible music lost energy scoring
+    # entirely. Explicit `is None` checks fix it.
+    target_energy = user_prefs.get("target_energy")
+    if target_energy is None:
+        target_energy = user_prefs.get("energy")
+
     likes_acoustic = user_prefs.get("likes_acoustic", False)
 
-    if genre_pref and song.get("genre") == genre_pref:
+    if genre_pref and _norm(song.get("genre")) == genre_pref:
         score += 2.0
         reasons.append("genre match (+2.0)")
-    if mood_pref and song.get("mood") == mood_pref:
+    if mood_pref and _norm(song.get("mood")) == mood_pref:
         score += 2.0
         reasons.append("mood match (+2.0)")
 
@@ -148,6 +178,30 @@ def score_song(user_prefs: Dict, song: Dict) -> Tuple[float, List[str]]:
         reasons.append("no strong matches")
 
     return score, reasons
+
+
+def max_possible_score(user_prefs: Dict) -> float:
+    """
+    The highest score any song could earn given this profile.
+
+    Used by the retrieval layer to normalize the numeric score to 0..1 before
+    blending it with semantic similarity. Without this, a profile that only
+    specifies energy (max 3.0) would be scaled against the same ceiling as a
+    fully-specified one (max 8.0), and the blend would be meaningless.
+    """
+    total = 0.0
+    if _norm(user_prefs.get("favorite_genre") or user_prefs.get("genre")):
+        total += 2.0
+    if _norm(user_prefs.get("favorite_mood") or user_prefs.get("mood")):
+        total += 2.0
+    energy = user_prefs.get("target_energy")
+    if energy is None:
+        energy = user_prefs.get("energy")
+    if energy is not None:
+        total += 3.0
+    if user_prefs.get("likes_acoustic"):
+        total += 1.0
+    return total
 
 
 def recommend_songs(user_prefs: Dict, songs: List[Dict], k: int = 5) -> List[Tuple[Dict, float, str]]:
